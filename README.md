@@ -7,6 +7,9 @@ A PHP CLI tool for monitoring Postal mail server delivery failures and sending e
 - Monitors MariaDB database for failed deliveries
 - Filters for outgoing messages only
 - Notifies both the admin and the original sender about delivery failures
+- Tells automatic bounces apart from mail that somebody really sent, and shows the original email behind a bounce
+- Shows which credential was used to send the failed email
+- Sends an optional weekly digest of incoming mail dropped as spam
 - Prevents notification loops by excluding monitor-generated emails
 - Tracks already processed failures to avoid duplicate notifications
 - Sends detailed email notifications about delivery failures
@@ -42,6 +45,8 @@ port = 3306
 user = postal
 password = your_db_password
 name = postal-server-1
+; Postal's main database, used to look up credential names (default: postal)
+main_name = postal
 ```
 
 ### SMTP Configuration
@@ -63,7 +68,7 @@ from_email = postal-monitor@yourdomain.com
 notify_sender = true
 ```
 
-- `notify_sender` - when `true` (default), the original sender of the failed email also receives the failure notification. In that case the sender is the visible `To` recipient and the admin address is added as `Bcc`, so the sender does not see who else was notified. Set to `false` to only notify the admin (plain `To`).
+- `notify_sender` - when `true` (default), the original sender of the failed email also receives the failure notification. In that case the sender is the visible `To` recipient and the admin address is added as `Bcc`, so the sender does not see who else was notified. Set to `false` to only notify the admin (plain `To`). Failed bounces always go to the admin only, because Postal created them and the "sender" did not send anything.
 
 ### Monitoring Settings
 ```ini
@@ -71,6 +76,20 @@ notify_sender = true
 check_interval_minutes = 5
 state_file_path = /var/lib/postal-monitor/last_checked_delivery_id
 ```
+
+### Weekly Spam Digest
+```ini
+[spam_digest]
+; Weekly email listing incoming mail that Postal dropped as spam
+enabled = true
+day = monday
+; Hour in PHP's time zone (often UTC)
+hour = 8
+; Optional: Postal web UI address of the message list, used for links
+; messages_url = https://postal.yourdomain.com/org/ORG/servers/SERVER/messages
+```
+
+Postal drops incoming mail above the server's spam failure threshold (or on routes with spam mode "Fail") without telling anyone. The digest lists those emails, lowest score first, so you can spot a real one and open it in Postal. It is off unless `enabled = true` is set, and nothing is sent when nothing was dropped. If the monitor was not running at the scheduled time, the digest is sent on the next check. The first digest covers the last 7 days.
 
 ## Usage
 
@@ -82,6 +101,12 @@ php postal_monitor.php --config=/etc/postal-monitor/config.ini --once
 
 # Start continuous monitoring
 php postal_monitor.php --config=/etc/postal-monitor/config.ini
+
+# Print the notification for a delivery ID without sending it
+php postal_monitor.php --config=/etc/postal-monitor/config.ini --preview=12345
+
+# Print the spam digest for the last 30 days without sending it
+php postal_monitor.php --config=/etc/postal-monitor/config.ini --preview-digest=30
 
 # Show help
 php postal_monitor.php --help
@@ -134,7 +159,13 @@ SELECT
     m.rcpt_to,
     m.mail_from,
     m.subject,
-    m.scope
+    m.scope,
+    m.timestamp AS message_timestamp,
+    m.credential_id,
+    m.bounce,
+    m.bounce_for_id,
+    m.raw_table,
+    m.raw_headers_id
 FROM deliveries d
 JOIN messages m ON d.message_id = m.id
 WHERE d.id > :last_checked_id
@@ -148,11 +179,15 @@ The `mail_from != :monitor_from_email` filter prevents notification loops — if
 
 ## Notification Email Content
 
-The notification emails include:
-- Delivery failure details (ID, status, timestamp)
-- Original message information (from, to, subject)
-- Error details (code, output, error message)
-- Formatted HTML with clear sections
+For an email that somebody sent through Postal:
+- Sender, recipient and subject
+- Who sent it and how: credential name, mail program and mail hops (as far as the headers show them)
+- Why it failed: status, server response and details
+
+For a bounce that Postal created itself:
+- A clear note that nobody sent it
+- The original email that caused it, including its spam score, and why that email was not delivered
+- The bounce and why it failed
 
 ## Troubleshooting
 
