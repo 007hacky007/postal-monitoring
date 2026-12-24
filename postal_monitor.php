@@ -206,41 +206,38 @@ class PostalMonitor
         return $mail;
     }
 
-    private function sendNotification($failure)
+    private function sendReport($report, $recipient)
     {
         $mail = $this->createMailer();
+        $mail->setFrom($this->config['notifications']['from_email'], 'Postal Monitor');
+        $mail->addAddress($recipient);
+        $mail->isHTML(true);
+        $mail->Subject = $report['subject'];
+        $mail->Body = $this->renderHtml($report);
+        $mail->AltBody = $this->renderText($report);
+        $mail->send();
+    }
 
+    private function sendNotification($failure)
+    {
+        $this->log("Attempting to send notification for delivery ID: {$failure['id']}");
         try {
-            $notifConfig = $this->config['notifications'];
-            $this->log("Attempting to send notification for delivery ID: {$failure['id']}");
-            
-            // Recipients
-            $mail->setFrom($notifConfig['from_email'], 'Postal Monitor');
-
-            // When the sender is notified too, the admin address goes to Bcc
-            // so the sender does not see it
-            $senderEmail = $this->senderToNotify($failure);
-            if ($senderEmail !== null) {
-                $mail->addAddress($senderEmail);
-                $mail->addBCC($notifConfig['email']);
-                $this->log("Also notifying sender: $senderEmail");
-            } else {
-                $mail->addAddress($notifConfig['email']);
-            }
-
-            // Content
-            $mail->isHTML(true);
-            $report = $this->buildReport($failure);
-            $mail->Subject = $report['subject'];
-            $mail->Body = $this->renderHtml($report);
-            $mail->AltBody = $this->renderText($report);
-
-            $mail->send();
+            $this->sendReport($this->buildReport($failure), $this->config['notifications']['email']);
             $this->log("SUCCESS: Notification sent for delivery ID: {$failure['id']}");
-
         } catch (Exception $e) {
             $this->log("ERROR: Failed to send notification for delivery ID: {$failure['id']} - " . $e->getMessage(), true);
-            $this->log("SMTP Error Info: " . $mail->ErrorInfo, true);
+        }
+
+        // The sender gets a separate, shorter email without the technical details
+        $sender = $this->senderToNotify($failure);
+        if ($sender === null) {
+            return;
+        }
+        try {
+            $this->sendReport($this->buildSenderReport($failure), $sender);
+            $this->log("SUCCESS: Sender $sender notified about delivery ID: {$failure['id']}");
+        } catch (Exception $e) {
+            $this->log("ERROR: Failed to notify sender $sender about delivery ID: {$failure['id']} - " . $e->getMessage(), true);
         }
     }
 
@@ -309,20 +306,50 @@ class PostalMonitor
     }
 
     /**
-     * Address of the sender who should get a copy of the notification, or null.
+     * Address of the sender who should be told about the failure, or null.
      * Bounces are created by Postal, so their "sender" never sent anything.
+     * Postal does not verify the envelope sender, so only known domains are notified.
      */
     private function senderToNotify($failure)
     {
         $notifConfig = $this->config['notifications'];
-        $sender = $failure['mail_from'] ?? '';
+        $sender = trim($failure['mail_from'] ?? '');
         if (!filter_var($notifConfig['notify_sender'] ?? true, FILTER_VALIDATE_BOOLEAN)
             || (int) $failure['bounce'] === 1
-            || $sender === ''
-            || $sender === $notifConfig['email']) {
+            || !filter_var($sender, FILTER_VALIDATE_EMAIL)
+            || strcasecmp($sender, $notifConfig['email']) === 0) {
             return null;
         }
-        return $sender;
+
+        $allowed = $notifConfig['sender_domains'] ?? $this->domainOf($notifConfig['from_email']);
+        $allowed = array_map('trim', explode(',', strtolower($allowed)));
+        return in_array($this->domainOf($sender), $allowed, true) ? $sender : null;
+    }
+
+    private function domainOf($address)
+    {
+        return strtolower(substr(strrchr($address, '@') ?: '', 1));
+    }
+
+    /** Short report for the sender: no credential, server or routing details. */
+    private function buildSenderReport($failure)
+    {
+        return [
+            'subject' => "[Postal] Your email to {$failure['rcpt_to']} was not delivered",
+            'title' => 'Your email was not delivered',
+            'summary' => ["Your email to {$failure['rcpt_to']} could not be delivered."],
+            'sections' => [
+                'Email' => [
+                    'To' => $failure['rcpt_to'],
+                    'Subject' => $failure['subject'],
+                    'Sent' => $this->formatTime($failure['message_timestamp']),
+                ],
+                'Why it failed' => [
+                    'Status' => $failure['status'],
+                    'Reason' => $failure['output'] ?: $failure['details'],
+                ],
+            ],
+        ];
     }
 
     private function buildReport($failure)
@@ -591,20 +618,12 @@ class PostalMonitor
             return;
         }
 
-        $mail = $this->createMailer();
         try {
             $report = $this->buildSpamDigest($last ?: strtotime('-7 days', $now), $now);
             if ($report === null) {
                 $this->log('Spam digest: nothing was dropped, no email sent');
             } else {
-                $notifConfig = $this->config['notifications'];
-                $mail->setFrom($notifConfig['from_email'], 'Postal Monitor');
-                $mail->addAddress($notifConfig['email']);
-                $mail->isHTML(true);
-                $mail->Subject = $report['subject'];
-                $mail->Body = $this->renderHtml($report);
-                $mail->AltBody = $this->renderText($report);
-                $mail->send();
+                $this->sendReport($report, $this->config['notifications']['email']);
                 $this->log('SUCCESS: Spam digest sent');
             }
             file_put_contents($stateFile, $now);
@@ -697,11 +716,14 @@ class PostalMonitor
             $this->log("Delivery $deliveryId not found", true);
             return false;
         }
-        $report = $this->buildReport($failure);
+        $mails = [[$this->config['notifications']['email'], $this->buildReport($failure)]];
         $sender = $this->senderToNotify($failure);
-        $admin = $this->config['notifications']['email'];
-        echo "\nTo: " . ($sender === null ? $admin : "$sender (Bcc: $admin)") . "\n";
-        echo "Subject: {$report['subject']}\n\n" . $this->renderText($report);
+        if ($sender !== null) {
+            $mails[] = [$sender, $this->buildSenderReport($failure)];
+        }
+        foreach ($mails as [$recipient, $report]) {
+            echo "\n=== To: $recipient\nSubject: {$report['subject']}\n\n" . $this->renderText($report);
+        }
         return true;
     }
 

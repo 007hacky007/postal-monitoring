@@ -66,9 +66,12 @@ email = admin@yourdomain.com
 from_email = postal-monitor@yourdomain.com
 ; Also send failure notification to the original sender (mail_from)
 notify_sender = true
+; Only notify senders in these domains, comma separated (default: domain of from_email)
+sender_domains = yourdomain.com
 ```
 
-- `notify_sender` - when `true` (default), the original sender of the failed email also receives the failure notification. In that case the sender is the visible `To` recipient and the admin address is added as `Bcc`, so the sender does not see who else was notified. Set to `false` to only notify the admin (plain `To`). Failed bounces always go to the admin only, because Postal created them and the "sender" did not send anything.
+- `notify_sender` - when `true` (default), the original sender of the failed email gets a separate, shorter email with the recipient, subject and reason. The credential, mail program and mail hops are only in the admin's email. Set to `false` to only notify the admin. Failed bounces always go to the admin only, because Postal created them and the "sender" did not send anything.
+- `sender_domains` - only senders in these domains are notified. Postal does not verify the envelope sender, so this stops notifications from going to outside addresses. Without this setting, only the domain of `from_email` is allowed.
 
 ### Monitoring Settings
 ```ini
@@ -179,7 +182,7 @@ The `mail_from != :monitor_from_email` filter prevents notification loops — if
 
 ## Notification Email Content
 
-For an email that somebody sent through Postal:
+For an email that somebody sent through Postal (admin's version):
 - Sender, recipient and subject
 - Who sent it and how: credential name, mail program and mail hops (as far as the headers show them)
 - Why it failed: status, server response and details
